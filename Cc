@@ -1,0 +1,324 @@
+import pygame
+import sys
+import random
+
+# 初始化 Pygame
+pygame.init()
+
+# 常量定義
+SCREEN_WIDTH = 800
+SCREEN_HEIGHT = 900
+BOARD_WIDTH = 9  # 中國象棋棋盤寬 9 線
+BOARD_HEIGHT = 10  # 高 10 線
+GRID_SIZE = 80
+BOARD_OFFSET_X = (SCREEN_WIDTH - BOARD_WIDTH * GRID_SIZE) // 2
+BOARD_OFFSET_Y = (SCREEN_HEIGHT - BOARD_HEIGHT * GRID_SIZE) // 2
+
+# 顏色
+BLACK = (0, 0, 0)
+WHITE = (255, 255, 255)
+RED = (255, 0, 0)
+BROWN = (139, 69, 19)
+
+# 棋子價值（用於未來擴展評估函數）
+PIECE_VALUES = {
+    '兵': 1, '卒': 1,
+    '炮': 5,
+    '馬': 4,
+    '車': 9,
+    '相': 2, '象': 2,
+    '仕': 2, '士': 2,
+    '帥': 1000, '將': 1000
+}
+
+# 棋子類別
+class Piece:
+    def __init__(self, name, color, x, y, image=None):
+        self.name = name  # 如 '將', '車' 等
+        self.color = color  # 'red' 或 'black'
+        self.x = x  # 棋盤坐標 (0-8)
+        self.y = y  # 棋盤坐標 (0-9)
+        self.image = image  # Pygame 圖片
+        self.selected = False
+
+    def draw(self, screen):
+        px = BOARD_OFFSET_X + self.x * GRID_SIZE
+        py = BOARD_OFFSET_Y + self.y * GRID_SIZE
+        if self.image:
+            screen.blit(self.image, (px - GRID_SIZE // 2 + 10, py - GRID_SIZE // 2 + 10))
+        else:
+            # Fallback: 用文字顯示
+            font = pygame.font.SysFont(None, 40)
+            text = font.render(self.name, True, RED if self.color == 'red' else BLACK)
+            screen.blit(text, (px - 20, py - 20))
+        
+        if self.selected:
+            pygame.draw.circle(screen, RED, (px, py), GRID_SIZE // 2, 2)
+
+    def can_move_to(self, new_x, new_y, pieces):
+        if not (0 <= new_x < BOARD_WIDTH and 0 <= new_y < BOARD_HEIGHT):
+            return False
+        
+        # 檢查目標是否有同色棋子
+        target = self.get_piece_at(new_x, new_y, pieces)
+        if target and target.color == self.color:
+            return False
+        
+        dx = new_x - self.x
+        dy = new_y - self.y
+        abs_dx = abs(dx)
+        abs_dy = abs(dy)
+        
+        if self.name in ['帥', '將']:  # 帥/將：九宮內一步
+            palace_y = (7,9) if self.color == 'red' else (0,2)
+            if not (3 <= new_x <= 5 and palace_y[0] <= new_y <= palace_y[1]):
+                return False
+            return (abs_dx + abs_dy == 1) and abs_dx <= 1 and abs_dy <= 1
+        
+        elif self.name in ['仕', '士']:  # 仕/士：九宮內斜一步
+            palace_y = (7,9) if self.color == 'red' else (0,2)
+            if not (3 <= new_x <= 5 and palace_y[0] <= new_y <= palace_y[1]):
+                return False
+            return abs_dx == 1 and abs_dy == 1
+        
+        elif self.name in ['相', '象']:  # 相/象：田字，不過河，不被堵
+            river_limit = 5 if self.color == 'red' else 4
+            if (self.color == 'red' and new_y < 5) or (self.color == 'black' and new_y > 4):
+                return False
+            if abs_dx == 2 and abs_dy == 2:
+                block_x = self.x + dx // 2
+                block_y = self.y + dy // 2
+                if self.get_piece_at(block_x, block_y, pieces):
+                    return False
+                return True
+            return False
+        
+        elif self.name == '車':  # 車：直線，無阻礙
+            if dx == 0 or dy == 0:
+                return self.is_path_clear(new_x, new_y, pieces)
+            return False
+        
+        elif self.name == '馬':  # 馬：日字，不被絆
+            if (abs_dx == 1 and abs_dy == 2) or (abs_dx == 2 and abs_dy == 1):
+                block_x = self.x + (dx // 2 if abs_dx == 1 else dx // abs_dx)
+                block_y = self.y + (dy // 2 if abs_dy == 1 else dy // abs_dy)
+                if self.get_piece_at(block_x, block_y, pieces):
+                    return False
+                return True
+            return False
+        
+        elif self.name == '炮':  # 炮：直線，無子走，有一子吃
+            if dx == 0 or dy == 0:
+                pieces_in_path = self.count_pieces_in_path(new_x, new_y, pieces)
+                if target:
+                    return pieces_in_path == 1  # 吃子需隔一子
+                else:
+                    return pieces_in_path == 0  # 走子無子
+            return False
+        
+        elif self.name in ['兵', '卒']:  # 兵/卒：前進，過河可橫
+            forward = -1 if self.color == 'red' else 1
+            if dy == forward and dx == 0:  # 前進
+                return True
+            river_crossed = (self.y <= 4 if self.color == 'red' else self.y >= 5)
+            if river_crossed and abs_dx == 1 and dy == 0:  # 過河橫走
+                return True
+            return False
+        
+        return False
+
+    def is_path_clear(self, new_x, new_y, pieces):
+        dx = new_x - self.x
+        dy = new_y - self.y
+        step_x = 0 if dx == 0 else dx // abs(dx)
+        step_y = 0 if dy == 0 else dy // abs(dy)
+        steps = max(abs(dx), abs(dy)) - 1
+        current_x, current_y = self.x + step_x, self.y + step_y
+        for _ in range(steps):
+            if self.get_piece_at(current_x, current_y, pieces):
+                return False
+            current_x += step_x
+            current_y += step_y
+        return True
+
+    def count_pieces_in_path(self, new_x, new_y, pieces):
+        dx = new_x - self.x
+        dy = new_y - self.y
+        step_x = 0 if dx == 0 else dx // abs(dx)
+        step_y = 0 if dy == 0 else dy // abs(dy)
+        steps = max(abs(dx), abs(dy)) - 1
+        current_x, current_y = self.x + step_x, self.y + step_y
+        count = 0
+        for _ in range(steps):
+            if self.get_piece_at(current_x, current_y, pieces):
+                count += 1
+            current_x += step_x
+            current_y += step_y
+        return count
+
+    def get_piece_at(self, x, y, pieces):
+        return next((p for p in pieces if p.x == x and p.y == y), None)
+
+    def get_possible_moves(self, pieces):
+        moves = []
+        for nx in range(BOARD_WIDTH):
+            for ny in range(BOARD_HEIGHT):
+                if self.can_move_to(nx, ny, pieces):
+                    moves.append((nx, ny))
+        return moves
+
+# 初始化棋盤
+def init_board():
+    pieces = []
+    
+    # 黑方 (AI)
+    pieces.append(Piece('車', 'black', 0, 0))
+    pieces.append(Piece('馬', 'black', 1, 0))
+    pieces.append(Piece('象', 'black', 2, 0))
+    pieces.append(Piece('士', 'black', 3, 0))
+    pieces.append(Piece('將', 'black', 4, 0))
+    pieces.append(Piece('士', 'black', 5, 0))
+    pieces.append(Piece('象', 'black', 6, 0))
+    pieces.append(Piece('馬', 'black', 7, 0))
+    pieces.append(Piece('車', 'black', 8, 0))
+    pieces.append(Piece('炮', 'black', 1, 2))
+    pieces.append(Piece('炮', 'black', 7, 2))
+    for i in [0, 2, 4, 6, 8]:
+        pieces.append(Piece('卒', 'black', i, 3))
+    
+    # 紅方 (玩家)
+    pieces.append(Piece('車', 'red', 0, 9))
+    pieces.append(Piece('馬', 'red', 1, 9))
+    pieces.append(Piece('相', 'red', 2, 9))
+    pieces.append(Piece('仕', 'red', 3, 9))
+    pieces.append(Piece('帥', 'red', 4, 9))
+    pieces.append(Piece('仕', 'red', 5, 9))
+    pieces.append(Piece('相', 'red', 6, 9))
+    pieces.append(Piece('馬', 'red', 7, 9))
+    pieces.append(Piece('車', 'red', 8, 9))
+    pieces.append(Piece('炮', 'red', 1, 7))
+    pieces.append(Piece('炮', 'red', 7, 7))
+    for i in [0, 2, 4, 6, 8]:
+        pieces.append(Piece('兵', 'red', i, 6))
+    
+    return pieces
+
+# 繪製棋盤
+def draw_board(screen):
+    screen.fill(WHITE)
+    for x in range(BOARD_WIDTH + 1):
+        pygame.draw.line(screen, BLACK, (BOARD_OFFSET_X + x * GRID_SIZE, BOARD_OFFSET_Y), 
+                         (BOARD_OFFSET_X + x * GRID_SIZE, BOARD_OFFSET_Y + BOARD_HEIGHT * GRID_SIZE))
+    for y in range(BOARD_HEIGHT + 1):
+        pygame.draw.line(screen, BLACK, (BOARD_OFFSET_X, BOARD_OFFSET_Y + y * GRID_SIZE), 
+                         (BOARD_OFFSET_X + BOARD_WIDTH * GRID_SIZE, BOARD_OFFSET_Y + y * GRID_SIZE))
+    
+    # 河界
+    font = pygame.font.SysFont(None, 30)
+    text = font.render('楚河', True, BLACK)
+    screen.blit(text, (BOARD_OFFSET_X + 1 * GRID_SIZE, BOARD_OFFSET_Y + 4.5 * GRID_SIZE - 15))
+    text = font.render('漢界', True, BLACK)
+    screen.blit(text, (BOARD_OFFSET_X + 5 * GRID_SIZE, BOARD_OFFSET_Y + 4.5 * GRID_SIZE - 15))
+
+# AI 移動邏輯（隨機選擇有效移動）
+def ai_move(pieces, current_turn):
+    if current_turn != 'black':
+        return
+    
+    # 收集所有黑方棋子的可能移動
+    possible_moves = []
+    for piece in pieces:
+        if piece.color == 'black':
+            moves = piece.get_possible_moves(pieces)
+            for nx, ny in moves:
+                possible_moves.append((piece, nx, ny))
+    
+    if not possible_moves:
+        return  # 無移動，遊戲結束（可添加邏輯）
+    
+    # 隨機選擇一個移動
+    piece, nx, ny = random.choice(possible_moves)
+    
+    # 執行移動
+    target = piece.get_piece_at(nx, ny, pieces)
+    if target:
+        pieces.remove(target)  # 吃子
+    piece.x = nx
+    piece.y = ny
+
+# 檢查遊戲結束（簡單：檢查帥/將是否存在）
+def check_game_over(pieces):
+    red_general = any(p.name == '帥' and p.color == 'red' for p in pieces)
+    black_general = any(p.name == '將' and p.color == 'black' for p in pieces)
+    if not red_general:
+        return '黑方勝'
+    if not black_general:
+        return '紅方勝'
+    return None
+
+# 主遊戲循環
+def main():
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+    pygame.display.set_caption('中國象棋 - 玩家 vs AI')
+    
+    pieces = init_board()
+    current_turn = 'red'  # 紅方（玩家）先走
+    selected_piece = None
+    game_over = None
+    
+    running = True
+    while running:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.MOUSEBUTTONDOWN and current_turn == 'red' and not game_over:
+                mx, my = event.pos
+                grid_x = (mx - BOARD_OFFSET_X) // GRID_SIZE
+                grid_y = (my - BOARD_OFFSET_Y) // GRID_SIZE
+                
+                if 0 <= grid_x < BOARD_WIDTH and 0 <= grid_y < BOARD_HEIGHT:
+                    # 查找點擊的棋子
+                    clicked_piece = next((p for p in pieces if p.x == grid_x and p.y == grid_y and p.color == 'red'), None)
+                    
+                    if selected_piece:
+                        if selected_piece.can_move_to(grid_x, grid_y, pieces):
+                            target_piece = selected_piece.get_piece_at(grid_x, grid_y, pieces)
+                            if target_piece:
+                                pieces.remove(target_piece)  # 吃子
+                            selected_piece.x = grid_x
+                            selected_piece.y = grid_y
+                            current_turn = 'black'
+                        selected_piece.selected = False
+                        selected_piece = None
+                    else:
+                        if clicked_piece:
+                            clicked_piece.selected = True
+                            selected_piece = clicked_piece
+        
+        # AI 輪到時自動移動
+        if current_turn == 'black' and not game_over:
+            ai_move(pieces, current_turn)
+            current_turn = 'red'
+        
+        # 檢查遊戲結束
+        game_over = check_game_over(pieces)
+        
+        draw_board(screen)
+        for piece in pieces:
+            piece.draw(screen)
+        
+        # 顯示輪到誰或遊戲結束
+        font = pygame.font.SysFont(None, 40)
+        if game_over:
+            text = font.render(game_over, True, RED)
+        else:
+            text = font.render(f'輪到：{"紅方 (玩家)" if current_turn == "red" else "黑方 (AI)"}', True, BLACK)
+        screen.blit(text, (20, 20))
+        
+        pygame.display.flip()
+    
+    pygame.quit()
+    sys.exit()
+
+if __name__ == '__main__':
+    main()
